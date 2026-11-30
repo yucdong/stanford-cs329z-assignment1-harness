@@ -27,7 +27,7 @@ class Aux:
 
 def session(lm, aux, budget=800, tools=None):
     result = adapters.run_agent_session(
-        lm, tools or [], AgentConfig(context_budget=budget, aux_lm=aux),
+        lm, tools or [], AgentConfig(context_budget=budget, aux_lm=aux, completion_check=False),
     )
     result.system_prompt = {"role": "system", "content": "Assist the user."}
     return result

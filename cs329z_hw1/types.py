@@ -156,7 +156,8 @@ class ParsedResponse:
 #   "max_turns"     the model-call budget for this user message ran out
 #   "token_budget"  the token budget for this user message ran out
 #   "malformed"     too many consecutive malformed replies
-StopReason = Literal["done", "max_turns", "token_budget", "malformed"]
+#   "incomplete"    optional completion review failed or exhausted its retries
+StopReason = Literal["done", "max_turns", "token_budget", "malformed", "incomplete"]
 
 
 @dataclass
@@ -208,12 +209,17 @@ class AgentConfig:
     deny_rules: tuple[str, ...] = ()  # regexes over the run_terminal command
     # A second model for calls that are not the agent's own turns
     # (summaries for compaction, the LLM calls inside your Part 1 tools).
-    # None means "use the agent's model".
+    # None means "use the agent's model" for summaries and tool calls;
+    # completion review requires an explicit auxiliary model.
     aux_lm: Any = None
     # Terminal workspace directory; None means the sandbox default.
     workspace: Optional[Path] = None
     # Seconds a run_terminal command may run; pass it to sandbox.run_terminal.
     terminal_timeout: float = 10.0
+    # Review final-answer candidates by default. Requires an explicit aux_lm;
+    # review input/output tokens count toward token_budget, but not max_turns.
+    completion_check: bool = True
+    max_completion_retries: int = 2  # extra attempts to finish after review
 
 
 # ------------------------------------------------------------- retrieval ---

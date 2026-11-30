@@ -54,7 +54,7 @@ def mentioned(prompt: str, names) -> list[str]:
 def test_full_toolset_is_named_in_the_system_prompt(scripted, tmp_path):
     """tools=None: the first model call names every Cardinal tool."""
     lm = scripted(["Hello."])
-    session = adapters.run_agent_session(lm, None, AgentConfig(aux_lm=AUX, workspace=tmp_path))
+    session = adapters.run_agent_session(lm, None, AgentConfig(aux_lm=AUX, workspace=tmp_path, completion_check=False))
     session.send("Hi.")
     missing = [name for name in CARDINAL_NAMES if name not in system_prompt(lm)]
     assert not missing, (
@@ -76,7 +76,7 @@ def test_creating_a_session_does_not_read_the_archive(scripted, tmp_path, monkey
     monkeypatch.setattr(data, "EMAILS_PATH", Path(tmp_path) / "no-such-archive.jsonl")
     lm = scripted(["Hello."])
     try:
-        adapters.run_agent_session(lm, None, AgentConfig(aux_lm=AUX, workspace=tmp_path))
+        adapters.run_agent_session(lm, None, AgentConfig(aux_lm=AUX, workspace=tmp_path, completion_check=False))
     except (AssertionError, NotImplementedError):
         raise
     except Exception as exc:
@@ -95,7 +95,7 @@ def test_explicit_list_gives_exactly_those_tools(scripted):
     tools and none of the Cardinal ones."""
     fx = make_fixture_tools()
     lm = scripted(["Hello."])
-    session = adapters.run_agent_session(lm, fx.tools, AgentConfig(aux_lm=AUX))
+    session = adapters.run_agent_session(lm, fx.tools, AgentConfig(aux_lm=AUX, completion_check=False))
     session.send("Hi.")
     prompt = system_prompt(lm)
     missing = [name for name in TOOL_NAMES if name not in prompt]
@@ -110,7 +110,7 @@ def test_explicit_list_gives_exactly_those_tools(scripted):
 def test_explicit_list_plus_user_adds_ask_user(scripted):
     fx = make_fixture_tools()
     lm = scripted(["Hello."])
-    config = AgentConfig(aux_lm=AUX, user=ScriptedUser())
+    config = AgentConfig(aux_lm=AUX, user=ScriptedUser(), completion_check=False)
     session = adapters.run_agent_session(lm, fx.tools, config)
     session.send("Hi.")
     prompt = system_prompt(lm)
@@ -122,7 +122,7 @@ def test_explicit_list_plus_user_adds_ask_user(scripted):
 def test_explicit_list_plus_memory_dir_adds_remember_and_recall(scripted, tmp_path):
     fx = make_fixture_tools()
     lm = scripted(["Hello."])
-    config = AgentConfig(aux_lm=AUX, memory_dir=tmp_path / "memory")
+    config = AgentConfig(aux_lm=AUX, memory_dir=tmp_path / "memory", completion_check=False)
     session = adapters.run_agent_session(lm, fx.tools, config)
     session.send("Hi.")
     prompt = system_prompt(lm)

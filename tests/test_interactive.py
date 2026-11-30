@@ -83,6 +83,7 @@ def call(name: str, **args) -> dict:
 def make_session(lm, user, mode="confirm", **config):
     fx = make_fixture_tools()
     config.setdefault("aux_lm", AUX)
+    config.setdefault("completion_check", False)
     session = adapters.run_agent_session(lm, fx.tools, AgentConfig(mode=mode, user=user, **config))
     return session, fx
 
@@ -213,7 +214,7 @@ def test_run_terminal_needs_approval_in_confirm_mode(scripted, tmp_path):
             "Done.",
         ]
     )
-    config = AgentConfig(mode="confirm", user=user, workspace=tmp_path, aux_lm=AUX)
+    config = AgentConfig(mode="confirm", user=user, workspace=tmp_path, aux_lm=AUX, completion_check=False)
     session = adapters.run_agent_session(lm, None, config)
     result = send(session, "Write the files.")
 

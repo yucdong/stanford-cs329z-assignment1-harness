@@ -11,6 +11,7 @@ from tests.helpers import truncated
 
 def make_session(lm, **config):
     fx = make_fixture_tools()
+    config.setdefault("completion_check", False)
     return adapters.run_agent_session(lm, fx.tools, AgentConfig(**config)), fx
 
 

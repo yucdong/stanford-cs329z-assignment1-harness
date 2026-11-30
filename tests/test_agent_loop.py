@@ -70,6 +70,7 @@ MALFORMED_KINDS = ["unparseable", "unknown_tool", "invalid_args"]
 def make_session(lm, fx=None, **config):
     fx = fx if fx is not None else make_fixture_tools()
     config.setdefault("aux_lm", AUX)
+    config.setdefault("completion_check", False)
     session = adapters.run_agent_session(lm, fx.tools, AgentConfig(**config))
     return session, fx
 

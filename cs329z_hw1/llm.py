@@ -13,8 +13,8 @@ are yours to build on top of this call.
 What the wrapper does for you:
 
 * Disk cache. Every call is cached under ``.lm_cache/`` keyed on the backend,
-  endpoint, model, sampling settings, and exact messages. Re-running unchanged
-  code costs nothing.
+  endpoint, model, sampling settings, exact messages, and response text version.
+  Re-running unchanged calls costs nothing.
 * Cost ledger. Every call that reaches the provider is appended to
   ``.lm_cache/ledger.jsonl`` with its token counts and dollar cost.
   ``uv run python -m cs329z_hw1.llm`` prints a spending report.
@@ -98,6 +98,9 @@ PRICES = {
 }
 
 VALID_ROLES = ("system", "user", "assistant")
+
+# Bump when Responses text extraction changes: cached strings bypass extraction.
+_RESPONSES_TEXT_VERSION = 2
 
 
 class BudgetExceeded(RuntimeError):
@@ -419,8 +422,11 @@ class LM:
             self.last_response["logging_error"] = f"{type(exc).__name__}: {exc}"
 
     def _key(self, messages: list[Message]) -> str:
+        settings = [self._endpoint_key, self.temperature, self.max_tokens, self.reasoning_effort, self.salt, messages]
+        if self.api_type == "responses":
+            settings.append({"response_text_version": _RESPONSES_TEXT_VERSION})
         blob = json.dumps(
-            [self._endpoint_key, self.temperature, self.max_tokens, self.reasoning_effort, self.salt, messages],
+            settings,
             sort_keys=True,
             ensure_ascii=False,
         )
@@ -498,25 +504,13 @@ class LM:
         if self.reasoning_effort and self._endpoint_key not in _NO_EFFORT:
             kwargs["reasoning"] = {"effort": self.reasoning_effort}
         response = self._request_with_fallback(self._read_response, kwargs)
-        parts = []
-        for item in response.output:
-            if item.type == "reasoning":
-                continue
-            if item.type != "message":
-                raise RuntimeError(f"Unexpected Responses output {item.type!r}; LM expects text only.")
-            for part in item.content:
-                if part.type == "output_text":
-                    parts.append(part.text)
-                elif part.type == "refusal":
-                    parts.append(part.refusal)
-                else:
-                    raise RuntimeError(f"Unexpected Responses content {part.type!r}.")
+        text = _responses_text(response)
         usage = _normalize_usage(response.usage, responses=True)
         usage.update(
             finish_reason="length" if response.status == "incomplete" else "stop",
             response_model=response.model,
         )
-        return "".join(parts), usage
+        return text, usage
 
     def _read_response(self, **kwargs):
         terminal = None
@@ -573,6 +567,40 @@ class LM:
                     reasoning_options.pop("reasoning")
                 else:
                     raise
+
+
+def _responses_text(response) -> str:
+    """Separate progress from answers without hiding text-protocol calls.
+
+    Validate all output before selecting text, including messages we would omit.
+    Unphased messages keep their legacy behavior; explicit refusals stay visible.
+    """
+    visible_parts: list[str] = []
+    answer_parts: list[str] = []
+    for item in response.output:
+        if item.type == "reasoning":
+            continue
+        if item.type != "message":
+            raise RuntimeError(f"Unexpected Responses output {item.type!r}; LM expects text only.")
+        for part in item.content:
+            if part.type == "output_text":
+                text = part.text
+            elif part.type == "refusal":
+                text = part.refusal
+            else:
+                raise RuntimeError(f"Unexpected Responses content {part.type!r}.")
+            visible_parts.append(text)
+            if getattr(item, "phase", None) != "commentary" or part.type == "refusal":
+                answer_parts.append(text)
+
+    # Join before checking: a call can span messages or contain malformed JSON.
+    # Preserve the entire response so the parser can reject extra calls, too.
+    visible_text = "".join(visible_parts)
+    if response.status == "incomplete" or "<tool_call>" in visible_text:
+        return visible_text
+    # Commentary alone becomes an empty reply for the caller's existing retry
+    # policy. Incomplete responses above retain all partial diagnostic text.
+    return "".join(answer_parts)
 
 
 class _ResponsesError(RuntimeError):

@@ -332,7 +332,7 @@ def test_live_doc_questions(live_lm, live_aux, tmp_path):
             "item": item,
             "text": result.text,
             "status": result.status,
-            "correct": contains_any(result.text, item["answers"]),
+            "correct": result.status == "done" and contains_any(result.text, item["answers"]),
             "tokens": result_tokens(session.transcript),
             "calls": len(events(session.transcript, "tool_call")),
         }

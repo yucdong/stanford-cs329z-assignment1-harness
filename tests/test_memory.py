@@ -50,6 +50,7 @@ def call(name: str, **args) -> dict:
 def make_session(lm, memory_dir, **config):
     fx = make_fixture_tools()
     config.setdefault("aux_lm", AUX)
+    config.setdefault("completion_check", False)
     return adapters.run_agent_session(lm, fx.tools, AgentConfig(memory_dir=memory_dir, **config))
 
 
@@ -252,7 +253,7 @@ def run_pair(pair: dict, live_lm, live_aux, base_dir, share_memory: bool = True)
     first = session_1.send(pair["session_1"])
     session_2 = adapters.run_agent_session(live_lm, None, config(second_dir))
     second = session_2.send(pair["session_2"])
-    ok = any(contains(second.text, a) for a in pair["any_of"]) and not any(
+    ok = second.status == "done" and any(contains(second.text, a) for a in pair["any_of"]) and not any(
         contains(second.text, a) for a in pair["none_of"]
     )
     return {"pair": pair, "first": first.text, "second": second.text, "ok": ok}

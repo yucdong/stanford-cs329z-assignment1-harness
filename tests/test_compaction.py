@@ -77,7 +77,7 @@ def run_long_session(scripted, canned_aux):
     script = [entry for i in range(1, SENDS + 1) for entry in send_script(i)]
     lm = scripted(script + ["Yes, the session is still working."])
     fx = make_fixture_tools()
-    config = AgentConfig(context_budget=COMPACTION_BUDGET, aux_lm=canned_aux, max_turns=10)
+    config = AgentConfig(context_budget=COMPACTION_BUDGET, aux_lm=canned_aux, max_turns=10, completion_check=False)
     session = adapters.run_agent_session(lm, fx.tools, config)
     results, snapshot = [], None
     for i in range(1, SENDS + 1):
@@ -163,7 +163,7 @@ def test_one_result_larger_than_the_budget(scripted, canned_aux):
     next model call is still within the budget."""
     lm = scripted([call("big_output", n_lines=3000), call("big_output", n_lines=3000), "Done."])
     fx = make_fixture_tools()
-    config = AgentConfig(context_budget=COMPACTION_BUDGET, aux_lm=canned_aux)
+    config = AgentConfig(context_budget=COMPACTION_BUDGET, aux_lm=canned_aux, completion_check=False)
     session = adapters.run_agent_session(lm, fx.tools, config)
     result = send(session, "Print the large output twice. Reference BIG-5561.")
     assert result.status == "done", f"expected 'done', got {result.status!r}"
@@ -178,7 +178,7 @@ def test_no_compaction_needed_means_nothing_is_lost(scripted, canned_aux):
     is still in the last model call."""
     lm = scripted([call("lookup", key="hq_address"), call("add", a=1, b=2), "Done."])
     fx = make_fixture_tools()
-    session = adapters.run_agent_session(lm, fx.tools, AgentConfig(aux_lm=canned_aux))
+    session = adapters.run_agent_session(lm, fx.tools, AgentConfig(aux_lm=canned_aux, completion_check=False))
     send(session, "Look up the address, then add.")
     from tests.fixture_tools import DIRECTORY
 
@@ -250,7 +250,7 @@ def test_live_constraint_survives_compaction(live_lm, live_aux):
         f"(budget {COMPACTION_BUDGET}), model {live_lm.model}\nanswer: {result.text!r}"
     )
     assert_within_budget(lm.calls, COMPACTION_BUDGET)
-    assert has_cap and has_city, (
+    assert result.status == "done" and has_cap and has_city, (
         "after compaction the agent no longer knows what the user required in the first "
-        f"message (budget cap 18,450 dollars; Boulder). Its answer: {result.text!r}"
+        f"message (budget cap 18,450 dollars; Boulder). Status: {result.status!r}. Its answer: {result.text!r}"
     )

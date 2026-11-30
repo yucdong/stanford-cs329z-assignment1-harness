@@ -75,7 +75,7 @@ def test_t04_trace(archive):
     try:
         result = session.send(item["question"])
         report.update(status=result.status, answer=result.text,
-                      correct=contains_any(result.text, item["answers"]))
+                      correct=result.status == "done" and contains_any(result.text, item["answers"]))
     except Exception as exc:
         report.update(status="exception", error=f"{type(exc).__name__}: {exc}")
         raise

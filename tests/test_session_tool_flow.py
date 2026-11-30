@@ -41,6 +41,7 @@ def make_session(scripted, replies, tools, **config):
     lm = scripted(replies)
     config.setdefault("context_budget", 800)
     config.setdefault("aux_lm", scripted(["Short summary."], repeat_last=True))
+    config.setdefault("completion_check", False)
     session = adapters.run_agent_session(lm, tools, AgentConfig(**config))
     session.system_prompt = {"role": "system", "content": "Assist the user."}
     return session, lm

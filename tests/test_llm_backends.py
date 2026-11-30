@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from types import SimpleNamespace
@@ -408,3 +409,203 @@ def test_old_sdk_error_is_actionable(bridge):
     model._client = SimpleNamespace()
     with pytest.raises(RuntimeError, match="uv sync --locked"):
         model(MESSAGES)
+
+
+_MISSING_PHASE = object()
+_ADD_CALL = '<tool_call>{"name":"add","args":{"a":1,"b":2}}</tool_call>'
+
+
+def phase_message(text, *, phase=_MISSING_PHASE, refusal=False):
+    message = {
+        "id": "msg_phase", "type": "message", "role": "assistant", "status": "completed",
+        "content": [{"type": "refusal", "refusal": text}] if refusal else [
+            {"type": "output_text", "text": text, "annotations": []},
+        ],
+    }
+    if phase is not _MISSING_PHASE:
+        message["phase"] = phase
+    return message
+
+
+def phase_terminal(*messages, status="completed", reason=None):
+    event = terminal(status=status, reason=reason)
+    event["response"]["output"] = list(messages)
+    return event
+
+
+@pytest.mark.parametrize("messages,expected", [
+    ([phase_message("Looking. ", phase="commentary"), phase_message("42", phase="final_answer")], "42"),
+    ([phase_message("Looking.", phase="commentary")], ""),
+    ([phase_message("Looking.", phase="commentary"), phase_message("", phase="final_answer")], ""),
+    ([phase_message("First "), phase_message("second")], "First second"),
+    ([phase_message("Legacy", phase=None)], "Legacy"),
+    ([phase_message("Future", phase="future_phase")], "Future"),
+])
+def test_response_phase_selects_final_text_and_preserves_legacy_messages(api, bridge, messages, expected):
+    api.replies.append([phase_terminal(*messages)])
+    assert llm.LM()(MESSAGES) == expected
+    assert len(api.requests) == 1
+
+
+@pytest.mark.parametrize("final_text", [None, "", " \n "])
+def test_commentary_without_a_final_answer_is_not_cached(api, bridge, final_text):
+    messages = [phase_message("I will look it up.", phase="commentary")]
+    if final_text is not None:
+        messages.append(phase_message(final_text, phase="final_answer"))
+    api.replies.extend([
+        [phase_terminal(*messages)],
+        [phase_terminal(phase_message("Recovered.", phase="final_answer"))],
+    ])
+    model = llm.LM()
+    assert not model(MESSAGES).strip()
+    assert len(api.requests) == 1  # No retry inside the LM wrapper.
+    assert model.last_response["attempts"][0]["response"]["output"][0]["content"][0]["text"] == "I will look it up."
+    assert model(MESSAGES) == "Recovered."
+    assert len(api.requests) == 2 and model.cached_calls == 0
+
+
+@pytest.mark.parametrize("messages,valid", [
+    ([phase_message(_ADD_CALL, phase="commentary")], True),
+    ([phase_message("Adding. ", phase="commentary"), phase_message(_ADD_CALL, phase="final_answer")], True),
+    ([phase_message("<tool_", phase="commentary"), phase_message(_ADD_CALL[len("<tool_"):], phase="final_answer")], True),
+    ([phase_message(_ADD_CALL[:35], phase="commentary"), phase_message(_ADD_CALL[35:], phase="final_answer")], True),
+    ([phase_message("<tool_call>{bad json}</tool_call>", phase="commentary"), phase_message(_ADD_CALL, phase="final_answer")], False),
+    ([phase_message(_ADD_CALL, phase="commentary"), phase_message(_ADD_CALL, phase="final_answer")], False),
+    ([phase_message(_ADD_CALL, phase="final_answer"), phase_message("<tool_call>{", phase="commentary")], False),
+    ([phase_message("<tool_call>{", phase="commentary"), phase_message("I am done.", phase="final_answer")], False),
+])
+def test_text_protocol_keeps_all_phases_for_parser_validation(api, bridge, messages, valid):
+    from cs329z_hw1 import adapters
+
+    api.replies.append([phase_terminal(*messages)])
+    expected = "".join(part["text"] for message in messages for part in message["content"])
+    actual = llm.LM()(MESSAGES)
+    assert actual == expected
+    parsed = adapters.run_parse_response(actual)
+    if valid:
+        assert parsed.error is None and parsed.tool_call is not None
+        assert parsed.tool_call.name == "add" and parsed.tool_call.args == {"a": 1, "b": 2}
+    else:
+        assert parsed.error and parsed.tool_call is None
+
+
+@pytest.mark.parametrize("kind", ["native_tool", "unknown_content"])
+@pytest.mark.parametrize("bad_first", [False, True])
+def test_phase_selection_still_validates_every_output_item(api, bridge, kind, bad_first):
+    good = phase_message("Final answer.", phase="final_answer")
+    if kind == "native_tool":
+        bad = {
+            "type": "function_call", "id": "fc_test", "call_id": "call_test",
+            "name": "search", "arguments": "{}", "status": "completed",
+        }
+        match = "expects text only"
+    else:
+        bad = phase_message("Ignored commentary", phase="commentary")
+        bad["content"] = [{"type": "unsupported_content", "text": "Invalid content"}]
+        match = "Unexpected Responses content"
+    api.replies.append([phase_terminal(*([bad, good] if bad_first else [good, bad]))])
+    with pytest.raises(RuntimeError, match=match):
+        llm.LM()(MESSAGES)
+    assert len(api.requests) == 1
+
+
+@pytest.mark.parametrize("phase", ["commentary", "final_answer", None, "future_phase"])
+def test_explicit_refusal_is_preserved_in_every_phase(api, bridge, phase):
+    api.replies.append([phase_terminal(phase_message("Cannot do that.", phase=phase, refusal=True))])
+    assert llm.LM()(MESSAGES) == "Cannot do that."
+
+
+def test_commentary_text_is_filtered_but_its_refusal_part_is_preserved(api, bridge):
+    commentary = phase_message("I will check. ", phase="commentary")
+    commentary["content"].append({"type": "refusal", "refusal": "Cannot do that. "})
+    final = phase_message("Here is a safe alternative.", phase="final_answer")
+    api.replies.append([phase_terminal(commentary, final)])
+    assert llm.LM()(MESSAGES) == "Cannot do that. Here is a safe alternative."
+
+
+@pytest.mark.parametrize("text", ["Partial commentary", _ADD_CALL])
+def test_incomplete_response_keeps_commentary_and_truncation_status(api, bridge, tmp_path, text):
+    api.replies.append([phase_terminal(
+        phase_message(text, phase="commentary"),
+        status="incomplete", reason="max_output_tokens",
+    )])
+    with pytest.raises(llm.OutputTruncated) as caught:
+        llm.LM()(MESSAGES)
+    assert caught.value.text == text
+    assert len(api.requests) == 1
+    assert llm.read_ledger()[0]["finish_reason"] == "length"
+    assert not list(tmp_path.glob("*/*.json"))
+
+
+def test_stream_delta_does_not_rescue_an_empty_final_answer(api, bridge):
+    api.replies.append([
+        {"type": "response.output_text.delta", "delta": _ADD_CALL, "sequence_number": 0,
+         "item_id": "msg_phase", "output_index": 0, "content_index": 0},
+        phase_terminal(
+            phase_message("I will search.", phase="commentary"),
+            phase_message("", phase="final_answer"),
+        ),
+    ])
+    assert llm.LM()(MESSAGES) == ""
+    assert len(api.requests) == 1
+
+
+def legacy_cache_key(model, messages):
+    """The disk format used before Responses phase selection was introduced."""
+    blob = json.dumps(
+        [model._endpoint_key, model.temperature, model.max_tokens,
+         model.reasoning_effort, model.salt, messages],
+        sort_keys=True, ensure_ascii=False,
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def seed_legacy_cache(tmp_path, model, text):
+    key = legacy_cache_key(model, MESSAGES)
+    path = tmp_path / key[:2] / f"{key}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"text": text, "model": model.model}), encoding="utf-8")
+    return path
+
+
+def test_responses_extraction_does_not_reuse_legacy_text_cache(api, bridge, tmp_path):
+    model = llm.LM()
+    old_path = seed_legacy_cache(tmp_path, model, "Stale commentary cached as an answer.")
+    api.replies.append([phase_terminal(
+        phase_message("I will search.", phase="commentary"),
+        phase_message("Fresh final answer.", phase="final_answer"),
+    )])
+    assert model(MESSAGES) == "Fresh final answer."
+    assert model.cached_calls == 0 and len(api.requests) == 1
+    assert model(MESSAGES) == "Fresh final answer."
+    assert model.cached_calls == 1 and len(api.requests) == 1
+    assert json.loads(old_path.read_text(encoding="utf-8"))["text"] == "Stale commentary cached as an answer."
+
+
+def test_openrouter_keeps_its_existing_text_cache(api, tmp_path):
+    model = llm.LM()
+    seed_legacy_cache(tmp_path, model, "Existing OpenRouter answer.")
+    assert model(MESSAGES) == "Existing OpenRouter answer."
+    assert model.cached_calls == 1 and not api.requests
+
+
+def test_session_recovers_from_commentary_only_into_a_real_tool_call(api, bridge):
+    from cs329z_hw1 import adapters
+    from cs329z_hw1.types import AgentConfig
+    from tests.fixture_tools import make_fixture_tools
+
+    api.replies.extend([
+        [phase_terminal(phase_message("I will calculate that.", phase="commentary"))],
+        [phase_terminal(phase_message(_ADD_CALL, phase="commentary"))],
+        [phase_terminal(phase_message("3", phase="final_answer"))],
+    ])
+    fx = make_fixture_tools()
+    model = llm.LM()
+    session = adapters.run_agent_session(model, fx.tools, AgentConfig(max_turns=4, completion_check=False))
+    result = session.send("Add 1 and 2.")
+    assert result.status == "done" and result.text == "3"
+    assert len(api.requests) == 3
+    assert json.loads(api.requests[0].content)["input"] == json.loads(api.requests[1].content)["input"]
+    assert fx.calls == [("add", {"a": 1, "b": 2})]
+    assert [event["attempt"] for event in result.transcript if event["type"] == "model_retry"] == [1]
+    assert [event["name"] for event in result.transcript if event["type"] == "tool_call"] == ["add"]

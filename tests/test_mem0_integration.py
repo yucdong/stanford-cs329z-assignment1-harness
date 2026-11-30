@@ -43,6 +43,7 @@ def make(scripted, tmp_path):
     def create(script=("Noted.",), directory=None, aux=None, tools=None, **config):
         lm = scripted(list(script))
         aux = aux if aux is not None else Extractor(config.get("context_budget", 16000))
+        config.setdefault("completion_check", False)
         session = adapters.run_agent_session(lm, tools or [], AgentConfig(
             memory_dir=directory or tmp_path, aux_lm=aux, **config))
         sessions.append(session)
@@ -237,7 +238,7 @@ def test_no_memory_dir_stays_lazy(scripted, monkeypatch):
     def forbidden(*args):
         raise AssertionError("memory must remain uninitialized")
     monkeypatch.setattr(memory, "_new_backend", forbidden)
-    session = adapters.run_agent_session(scripted(["Done."]), [], AgentConfig())
+    session = adapters.run_agent_session(scripted(["Done."]), [], AgentConfig(completion_check=False))
     assert session.send("Hello").status == "done" and session.memory is None
     session.close()
 
@@ -260,7 +261,7 @@ def test_aux_none_routes_extraction_to_main_callable(scripted, tmp_path):
         if messages[0]["content"].startswith("Extract durable facts"):
             return aux(messages)
         return main(messages)
-    session = adapters.run_agent_session(shared, [], AgentConfig(memory_dir=tmp_path))
+    session = adapters.run_agent_session(shared, [], AgentConfig(memory_dir=tmp_path, completion_check=False))
     try:
         session.send("My cost center is CC-8812.")
         assert len(aux.calls) == 2 and len(main.calls) == 1

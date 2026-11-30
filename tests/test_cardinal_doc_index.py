@@ -22,7 +22,7 @@ def load_docs(monkeypatch):
 
 
 def test_registered_document_tools_share_lazy_index(load_docs):
-    session = adapters.run_agent_session(lambda messages: "unused", None, AgentConfig())
+    session = adapters.run_agent_session(lambda messages: "unused", None, AgentConfig(completion_check=False))
     load_docs.assert_not_called()
     search = session.tool_registry.execute("search_docs", {"query": "passwords"})
     assert search.status == "ok"

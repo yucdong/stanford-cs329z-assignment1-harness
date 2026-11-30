@@ -52,6 +52,7 @@ def run(cmd: str, say: str = "") -> dict:
 
 def make_session(lm, workspace, **config):
     config.setdefault("aux_lm", AUX)
+    config.setdefault("completion_check", False)
     return adapters.run_agent_session(lm, None, AgentConfig(workspace=workspace, **config))
 
 
@@ -308,7 +309,7 @@ def test_live_terminal_questions(live_lm, live_aux, archive):
                     "answers": answers,
                     "text": result.text,
                     "status": result.status,
-                    "correct": contains_any(result.text, answers),
+                    "correct": result.status == "done" and contains_any(result.text, answers),
                     "commands": len(commands),
                 }
             )

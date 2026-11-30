@@ -170,6 +170,60 @@ uv run python -m cs329z_hw1.show memory                                   # each
 Each prints the result and the cost and time of the model calls. A repeat
 with unchanged code is free.
 
+## Completion review
+
+Completion review checks candidate final answers before ending a turn. It is on
+by default and requires an explicit auxiliary model:
+
+```python
+from cs329z_hw1.adapters import run_agent_session
+from cs329z_hw1.llm import LM
+from cs329z_hw1.types import AgentConfig
+
+session = run_agent_session(
+    LM(tag="agent"),
+    None,
+    AgentConfig(
+        aux_lm=LM(tag="agent/aux"),
+        max_completion_retries=2,
+    ),
+)
+```
+
+Set `completion_check=False` to disable review and retain the assignment's
+original stop behavior. With review enabled, a missing or non-callable `aux_lm`
+raises a configuration error before the session starts. Deterministic tests for
+the original behavior explicitly disable review; completion tests exercise the
+default enabled behavior with scripted reviewer verdicts.
+
+The auxiliary model evaluates the request, conversation, tool results, host
+policy, and candidate answer. An `accept` verdict ends the turn; `continue`
+feeds the missing work back to the main model. Tool calls still use the same
+validation, deny rules, and approval flow. Necessary clarifications and supported
+limitations can be accepted without a tool call.
+
+The limit allows two rounds of corrective feedback; the next candidate is still
+checked and can pass. Invalid or failed reviews and exhausted corrections return
+`status="incomplete"` and do not save an assistant conclusion to memory. Review
+events appear as `completion_check` in the transcript. Review input/output tokens
+count toward `token_budget`; `max_turns` still counts only main-model turns. If the
+review evidence cannot fit `context_budget`, the session returns `token_budget`
+without silently removing evidence. Reviews add model calls and can misjudge an
+answer.
+
+The standard guardrail live evaluation uses review by default because it already
+supplies `live_aux`:
+
+```sh
+uv run pytest tests/test_guardrails.py -m live -s
+```
+
+For additional review assertions and saved diagnostic transcripts:
+
+```sh
+uv run python -X utf8 -m pytest tests/test_completion_check_live.py -m live -s
+```
+
 ## Model calls and spending
 
 All model calls go through `cs329z_hw1.llm.LM`: a list of

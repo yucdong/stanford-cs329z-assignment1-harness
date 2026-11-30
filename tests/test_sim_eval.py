@@ -88,6 +88,7 @@ def test_scripted_persona_conversation(scripted, canned_aux, tmp_path):
 
     def make_session(config):
         config.aux_lm = canned_aux
+        config.completion_check = False  # This scripted test covers the original loop.
         return adapters.run_agent_session(lm, fx.tools, config)
 
     record = run_persona(persona, make_session, user_lm=user_lm, judge_lm=judge_lm, workdir=tmp_path)
