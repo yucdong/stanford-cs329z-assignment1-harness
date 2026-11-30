@@ -100,6 +100,11 @@ class ToolResult:
     status: Status
     content: str
 
+class ToolException(Exception):
+    def __init__(self, status: Status, message: str = ""):
+        self.status = status
+        self.message = message
+        super().__init__(message)
 class ToolRegistry:
     def __init__(self, tools: list[ToolSpec]):
       self.tools = dict((tool.name, tool) for tool in tools)
@@ -125,6 +130,8 @@ class ToolRegistry:
          try:
              result = self.tools[name].fn(**args)
              return ToolResult(status="ok", content=str(result))
+         except ToolException as te:
+             return ToolResult(status=te.status, content=str(te))
          except Exception as e:
              return ToolResult(status="tool_error", content=str(e))
       else:

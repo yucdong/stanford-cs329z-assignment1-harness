@@ -15,10 +15,11 @@ description (the text the model reads to decide when and how to call it).
 from __future__ import annotations
 
 import copy
+import re
 from threading import Lock
 from typing import Any, Callable
 
-from cs329z_hw1.types import ToolSpec, AgentConfig
+from cs329z_hw1.types import ToolException, ToolSpec, AgentConfig
 from cs329z_hw1.tokens import CHARS_PER_TOKEN, count_message_tokens, count_tokens
 
 def _schema(properties: dict, required: list[str]) -> dict:
@@ -213,7 +214,7 @@ def make_terminal_tool(config: AgentConfig) -> ToolSpec:
 
         observation = _terminal_observation(terminal_result, config)
         if terminal_result.rejected or terminal_result.timed_out or terminal_result.exit_code != 0:
-            raise RuntimeError(observation)
+            raise ToolException(status="tool_error", message=observation)
         return observation
 
     return cardinal_spec(

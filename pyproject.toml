@@ -23,6 +23,7 @@ packages = ["cs329z_hw1"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-m 'not live' -q"
+cache_dir = "runs/pytest-cache"
 markers = [
     "live: makes real LLM calls (run with `uv run pytest -m live`)",
 ]

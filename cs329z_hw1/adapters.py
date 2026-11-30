@@ -801,124 +801,143 @@ class AgentSession:
     # back. You may append events of other types (for example "compaction"); the
     # tests ignore types they do not know.
     def send(self, user_message: str) -> AgentResult:
+        """Run one user request, preserving the conversation between sends."""
         if self._closed:
             raise RuntimeError("This session is closed.")
-        num_calls = 0
-        malformed_count = 0
-        empty_response_retries = 0
-        total_tokens = 0
         current_user = self._append_message("user", user_message, "user_request")
         self.transcript.append({"type": "user", "content": user_message})
         self._memory_start(current_user)
 
-        def finish(status: StopReason, text: str) -> AgentResult:
-            if status == "done":
-                self._memory_save("assistant", [
-                    {"role": "user", "content": user_message}, {"role": "assistant", "content": text},
-                ])
-            return AgentResult(
-                status=status, text=text, transcript=deepcopy(self.transcript)
-            )
+        try:
+            status, text = self._run_loop(current_user)
+        except _CompactionUnavailable as exc:
+            status = "token_budget"
+            text = f"Stopped during context compaction: {exc}"
 
+        if status == "done":
+            self._memory_save("assistant", [
+                {"role": "user", "content": user_message},
+                {"role": "assistant", "content": text},
+            ])
+        return AgentResult(status=status, text=text, transcript=deepcopy(self.transcript))
+
+    def _run_loop(self, current_user: dict) -> tuple[StopReason, str]:
+        """Advance model turns until a final answer or a per-send limit."""
+        num_calls = 0
+        total_tokens = 0
+        malformed_count = 0
+        empty_response_retries = 0
         while True:
             if total_tokens >= self.config.token_budget:
-                return finish("token_budget", "Stopped because the token budget was reached.")
+                return "token_budget", "Stopped because the token budget was reached."
             if num_calls >= self.config.max_turns:
-                return finish("max_turns", "Stopped because the maximum number of model calls was reached.")
+                return "max_turns", "Stopped because the maximum number of model calls was reached."
 
-            # Count the exact messages sent, including the system prompt.
-            try:
-                
-                # steering, add pending message
-                pending_message = self.config.user.pending_message()
-                if pending_message:
-                    self.transcript.append({"type": "user", "content": pending_message})
-                    current_user = self._append_message("user", pending_message, "user_request")
-
-                messages = self._prepare_context(current_user)
-            except _CompactionUnavailable as exc:
-                return finish("token_budget", f"Stopped during context compaction: {exc}")
+            current_user = self._poll_user(current_user)
+            messages = self._prepare_context(current_user)
             input_tokens = count_message_tokens(messages)
             num_calls += 1
-            error = None
-            try:
-                response = self.lm(messages)
-            except OutputTruncated as e:
-                response = e.text
-                error = f"Output truncated: {e}"
-
+            response, error = self._call_model(messages)
             total_tokens += input_tokens + count_tokens(response)
             self.transcript.append({"type": "assistant", "content": response})
 
             if error is None and not response.strip():
-                exhausted = empty_response_retries == 2
-                self.transcript.append({
-                    "type": "model_retry", "reason": "empty_response",
-                    "status": "exhausted" if exhausted else "retrying",
-                    "attempt": empty_response_retries + 1, "max_retries": 2,
-                    "model_call": num_calls,
-                })
-                if exhausted:
-                    return finish("malformed", "Stopped after an empty model response and 2 retries.")
                 empty_response_retries += 1
-                # Keep the same input for the retry. Empty outputs belong in the
-                # transcript, not the conversation or automatic fact extraction.
-                # The next iteration still checks the model-call/token budgets.
+                if self._record_empty_response_retry(empty_response_retries, num_calls):
+                    return "malformed", "Stopped after an empty model response and 2 retries."
+                # Empty replies stay out of the conversation. Retrying still
+                # checks budgets and polls for user steering on the next turn.
                 continue
             empty_response_retries = 0
             self._append_message("assistant", response, "assistant")
 
             # A truncated response is never executed, even if its prefix parses.
-            if error is None:
-                parsed_response = run_parse_response(response)
-                error = parsed_response.error
-
-            if error is not None:
-                try:
-                    error = self._bound_feedback(error, current_user, "error")
-                except _CompactionUnavailable as exc:
-                    return finish("token_budget", f"Stopped during context compaction: {exc}")
-                self.transcript.append({"type": "error", "content": error})
-                self._append_message("user", error, "error")
+            parsed = (
+                ParsedResponse(text=response, error=error)
+                if error is not None else run_parse_response(response)
+            )
+            if parsed.error is not None:
+                self._record_feedback({"type": "error", "content": parsed.error}, current_user)
                 malformed = True
-            elif parsed_response.tool_call is not None:
-                call = parsed_response.tool_call
-                self.transcript.append({
-                    "type": "tool_call", "name": call.name, "args": deepcopy(call.args)
-                })
-                tool_allowed = True
-                if self.mode == "confirm":
-                    tool_validation = self.tool_registry.validate(call.name, call.args)
-                    malformed = tool_validation is not None and tool_validation.status in ("unknown_tool", "invalid_args")
-                    tool_spec = self.tool_registry.get_tool_spec(call.name)
-                    if tool_validation is None and tool_spec is not None and tool_spec.read_only == False:
-                        approval = self.config.user.approve(call)
-                        if approval.approved == False:
-                            feedback = self._bound_feedback(f"User denied the tool call: {approval.reason}", current_user, "tool_result")
-                            self.transcript.append({
-                                "type": "tool_result", "name": call.name, "content": f"User denied the tool call: {approval.reason}", "status": "denied"
-                            })
-                            self._append_message("user", f"User denied the tool call: {approval.reason}", "tool_result")
-                            tool_allowed = False
-
-                if tool_allowed:
-                    tool_result = self.tool_registry.execute(call.name, call.args)
-                    try:
-                        feedback = self._bound_feedback(tool_result.content, current_user, f"tool_result {call.name} status={tool_result.status}")
-                    except _CompactionUnavailable as exc:
-                        return finish("token_budget", f"Stopped during context compaction: {exc}")
-                    self.transcript.append({
-                        "type": "tool_result", "name": call.name,
-                        "content": feedback, "status": tool_result.status,
-                    })
-                    self._append_message("user", feedback, "tool_result")
-                    malformed = tool_result.status in ("unknown_tool", "invalid_args")
+            elif parsed.tool_call is not None:
+                result = self._handle_tool_call(parsed.tool_call, current_user)
+                malformed = result.status in ("unknown_tool", "invalid_args")
             else:
-                return finish("done", parsed_response.text)
+                return "done", parsed.text
 
             malformed_count = malformed_count + 1 if malformed else 0
             if malformed_count >= self.config.max_malformed:
-                return finish("malformed", "Stopped after repeated consecutive malformed replies.")
+                return "malformed", "Stopped after repeated consecutive malformed replies."
+
+    def _poll_user(self, current_user: dict) -> dict:
+        """Poll once before a model call and return the latest user request."""
+        if self.config.user is not None:
+            pending = self.config.user.pending_message()
+            if pending:
+                self.transcript.append({"type": "user", "content": pending})
+                return self._append_message("user", pending, "user_request")
+        return current_user
+
+    def _call_model(self, messages: list[dict]) -> tuple[str, str | None]:
+        """Keep truncated output for diagnostics; propagate other LM errors."""
+        try:
+            return self.lm(messages), None
+        except OutputTruncated as exc:
+            return exc.text, f"Output truncated: {exc}"
+
+    def _record_empty_response_retry(self, attempt: int, model_call: int) -> bool:
+        """Log an empty reply and report whether its retry allowance is spent."""
+        max_retries = 2
+        exhausted = attempt > max_retries
+        self.transcript.append({
+            "type": "model_retry", "reason": "empty_response",
+            "status": "exhausted" if exhausted else "retrying",
+            "attempt": attempt, "max_retries": max_retries,
+            "model_call": model_call,
+        })
+        return exhausted
+
+    def _handle_tool_call(self, call: ToolCall, current_user: dict) -> ToolResult:
+        """Log every call, including rejected ones, and send back its result."""
+        self.transcript.append({
+            "type": "tool_call", "name": call.name, "args": deepcopy(call.args),
+        })
+        result = self._dispatch_tool_call(call)
+        self._record_feedback({
+            "type": "tool_result", "name": call.name,
+            "status": result.status, "content": result.content,
+        }, current_user)
+        return result
+
+    def _dispatch_tool_call(self, call: ToolCall) -> ToolResult:
+        """Validate, apply rules, request approval, then execute if allowed."""
+        validation = self.tool_registry.validate(call.name, call.args)
+        if validation is not None:
+            return validation
+
+        if call.name == "run_terminal" and any(
+            re.search(rule, call.args.get("cmd", "")) for rule in self.config.deny_rules
+        ):
+            return ToolResult(status="denied", content="Command denied by deny rules.")
+
+        spec = self.tool_registry.get_tool_spec(call.name)
+        if self.mode == "confirm" and spec is not None and not spec.read_only:
+            approval = self.config.user.approve(call)
+            if not approval.approved:
+                return ToolResult(
+                    status="denied", content=f"User denied the tool call: {approval.reason}",
+                )
+
+        return self.tool_registry.execute(call.name, call.args)
+
+    def _record_feedback(self, event: dict, current_user: dict) -> None:
+        """Bound feedback once and record exactly the content shown to the LM."""
+        source = event["type"]
+        if source == "tool_result":
+            source = f"tool_result {event['name']} status={event['status']}"
+        feedback = self._bound_feedback(event["content"], current_user, source)
+        self.transcript.append({**event, "content": feedback})
+        self._append_message("user", feedback, event["type"])
 
 
 def make_remember_tool(config: AgentConfig, memory=None, lm=None, event=None) -> ToolSpec:
