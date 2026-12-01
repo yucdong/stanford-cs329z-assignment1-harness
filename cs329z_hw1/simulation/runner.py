@@ -167,14 +167,32 @@ def converse(
                 session_record.ending = "agent_error"
             finally:
                 if session is not None:
-                    session_record.transcript = list(getattr(session, "transcript", []) or [])
+                    try:
+                        try:
+                            session_record.transcript = list(getattr(session, "transcript", []) or [])
+                        finally:
+                            # Release database locks before the next session or archival.
+                            close = getattr(session, "close", None)
+                            if callable(close):
+                                close()
+                    except (NotImplementedError, BudgetExceeded):
+                        raise
+                    except Exception:
+                        cleanup_error = traceback.format_exc()
+                        record.error = (
+                            f"{record.error}\nSession cleanup failed:\n{cleanup_error}"
+                            if record.error else cleanup_error
+                        )
+                        session_record.ending = "agent_error"
             if record.error:
                 break
     finally:
-        if memory_out is not None:  # keep what the agent stored, for inspection
-            shutil.rmtree(memory_out, ignore_errors=True)
-            shutil.copytree(memory_dir, memory_out)
-        shutil.rmtree(root, ignore_errors=True)
+        try:
+            if memory_out is not None:  # keep what the agent stored, for inspection
+                shutil.rmtree(memory_out, ignore_errors=True)
+                shutil.copytree(memory_dir, memory_out)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
     return record
 
 
@@ -203,6 +221,8 @@ def run_persona(
 
     make_session: called once per session with the AgentConfig; returns an
         object with ``send(message) -> AgentResult`` and ``transcript``.
+        If the object has a callable ``close``, it is called after the
+        transcript is saved, before the next session or memory archival.
     user_lm, judge_lm: default to the pinned "user" and "judge" models.
     agent_lms: the LM objects the agent uses in this conversation, if the
         caller wants their usage in ``record.usage["agent"]``.

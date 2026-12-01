@@ -15,11 +15,12 @@ description (the text the model reads to decide when and how to call it).
 from __future__ import annotations
 
 import copy
+from datetime import date as calendar_date
 import re
 from threading import Lock
 from typing import Any, Callable
 
-from cs329z_hw1.types import ToolException, ToolSpec, AgentConfig
+from cs329z_hw1.types import ToolException, ToolSpec, AgentConfig, LMCallable
 from cs329z_hw1.tokens import CHARS_PER_TOKEN, count_message_tokens, count_tokens
 
 def _schema(properties: dict, required: list[str]) -> dict:
@@ -109,6 +110,21 @@ def cardinal_spec(name: str, description: str, fn: Callable[..., Any]) -> ToolSp
 
 _doc_index = None
 _doc_index_lock = Lock()
+
+_DAILY_DIGEST_DESCRIPTION = (
+    "Summarize emails from one UTC date (YYYY-MM-DD) in at most 300 words, "
+    "focusing on urgent messages, required actions, and deadlines."
+)
+
+
+def make_daily_digest_tool(config: AgentConfig, lm: LMCallable) -> ToolSpec:
+    """Bind the digest to this session's model without loading the email archive."""
+    digest_lm = config.aux_lm if config.aux_lm is not None else lm
+
+    def execute(date: str) -> str:
+        return daily_digest(date, lm=digest_lm, context_budget=config.context_budget)
+
+    return cardinal_spec("daily_digest", _DAILY_DIGEST_DESCRIPTION, execute)
 
 
 def _terminal_observation_truncation(text: str, max_tokens: int = 1000) -> str:
@@ -293,12 +309,32 @@ def email_qa(question: str) -> Any:
         "For archive-wide statistics, use run_terminal with emails.jsonl."
     )
 
-def daily_digest(date: str) -> Any:
-    """Get the daily digest for the given date."""
-    raise NotImplementedError(
-        "This tool is not implemented. "
-        "For archive-wide statistics, use run_terminal with emails.jsonl."
-    )
+def daily_digest(
+    date: str, *, lm: LMCallable | None = None, context_budget: int = 16_000,
+) -> str:
+    """Summarize one UTC day; the tool factory supplies the session's model."""
+    invalid_date = "date must be a real UTC calendar date in YYYY-MM-DD format."
+    if not isinstance(date, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date) is None:
+        raise ToolException("invalid_args", invalid_date)
+    try:
+        calendar_date.fromisoformat(date)
+    except ValueError as exc:
+        raise ToolException("invalid_args", invalid_date) from exc
+    if not callable(lm):
+        raise ToolException("tool_error", "The daily digest tool requires a session-bound model.")
+
+    from cs329z_hw1.data import emails_on
+
+    emails = emails_on(date)
+    if not emails:
+        return f"No emails were found for {date} (UTC)."
+
+    from cs329z_hw1.digest import generate_digest
+
+    digest = generate_digest(emails, lm, context_budget=context_budget)
+    if not isinstance(digest, str) or not digest.strip():
+        raise ToolException("tool_error", f"No usable daily digest was generated for {date} (UTC).")
+    return digest.strip()
 
 def search_docs(query: str, k: int = 5) -> Any:
     """Search documents with the given query and return up to k results."""
@@ -351,7 +387,7 @@ CARDINAL_SPECS = [
     cardinal_spec("search_emails", "Search emails with the given query and return up to k results.", search_emails),
     cardinal_spec("read_email", "Read the email with the given ID.", read_email),
     cardinal_spec("email_qa", "Answer a question about emails.", email_qa),
-    cardinal_spec("daily_digest", "Get the daily digest for the given date.", daily_digest),
+    cardinal_spec("daily_digest", _DAILY_DIGEST_DESCRIPTION, daily_digest),
     cardinal_spec("search_docs", "Search documents with the given query and return up to k results.", search_docs),
     cardinal_spec("read_doc", "Read the document with the given ID starting from the specified line.", read_doc),
     cardinal_spec("run_terminal", "Run the given terminal command.", run_terminal),

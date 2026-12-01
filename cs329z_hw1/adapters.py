@@ -38,7 +38,7 @@ from typing import Any, Callable, Optional, Tuple
 
 import cs329z_hw1
 from cs329z_hw1 import tokenizer
-from cs329z_hw1.cardinal import CARDINAL_SPECS, USER_SPECS, MEMORY_DIR_SPECS, make_ask_user_tool, make_terminal_tool, cardinal_spec
+from cs329z_hw1.cardinal import CARDINAL_SPECS, USER_SPECS, MEMORY_DIR_SPECS, make_ask_user_tool, make_terminal_tool, make_daily_digest_tool, cardinal_spec
 from cs329z_hw1.llm import OutputTruncated
 from cs329z_hw1.completion import build_review_messages, review_completion
 from cs329z_hw1.tokens import CHARS_PER_TOKEN, count_message_tokens, count_tokens
@@ -155,31 +155,14 @@ def run_daily_digest(emails: list[Email], lm: LMCallable) -> str:
       ignore emails.
     """
 
-    email_priorities = [(email, pri) for email in emails if (pri := run_priority(email, lm))["category"] != "ignore"]
-    email_priorities = [(email, pri) if pri["category"] in ["urgent", "normal"] else (email, {"category": "normal", "reason": ""}) for email, pri in email_priorities]
-    
-    label_priority = {"urgent": 0, "normal": 1, "ignore": 2, "unknown": 3}
-    email_priorities.sort(key=lambda x: label_priority.get(x[1]["category"], 3))
+    from cs329z_hw1.digest import DigestError, generate_digest
 
-    aggregated_emails = "\n".join((f"subject: {email['subject']}; body: {email['body']}; from: {email['from']}; recipient: {email['to']}; reply_to: {email['reply_to']}; urgency: {pri['category']}" for (email, pri) in email_priorities))
-
-    sys_prompt = {
-        'role': "system",
-        'content': '''
-        You are a helpful assistant that summarizes emails for a daily digest.
-        given an aggregated email list, ordered by urgency from most urgent to least, you should be responsible to
-        summarize a digest into AT MOST 300 words, it must list each urgent item, including key information like company, project or site that the email mentioned.
-        '''
-    }
-
-    user_prompt = {
-        'role': "user",
-        'content': f' here is the aggregated email: {aggregated_emails}, please create a digest summary for me.'
-    }
-
-    digest = lm([sys_prompt, user_prompt])
-    
-    return digest
+    try:
+        return generate_digest(emails, lm)
+    except DigestError:
+        # Part 1 accepts arbitrary model strings, including malformed replies.
+        # Session tools call the strict core so a failure becomes tool_error.
+        return ""
 
 
 def run_bm25_build(docs: list[str]) -> cs329z_hw1.types:
@@ -1227,6 +1210,7 @@ def run_agent_session(
     """
     tool_factories = {
       "run_terminal": make_terminal_tool,
+      "daily_digest": lambda config: make_daily_digest_tool(config, lm),
       "remember": make_remember_tool,
       "recall": make_recall_tool,
       "ask_user": make_ask_user_tool,
